@@ -411,6 +411,35 @@ a hitch, and a `density_at` cache would be complexity bought with nothing. The
 proposal assumed a rebuild cost an order of magnitude more than it does; the
 measurement says leave it alone.
 
+### O7. The far field: shading what the haze already covers — implemented, -21 % at 4k
+
+**Measured:** 62.78 -> 49.43 and 50.20 ms at 5120 x 2880 over two runs (**-21 %**,
+4.26 -> 3.35 and 3.40 ms/Mpx). The 2560 x 1440 rows cannot resolve it: the frame
+sits on the 16.67 ms refresh ceiling before the change, so they show direction and
+not magnitude. A black-box reading of the first run after editing a shader is also
+worthless — the per-row recompile put the same row at 18.40 ms and then 13.57 ms.
+
+The aerial-perspective `smoothstep(61.0, HAZE_FAR, ...)` saturates at 138
+units, and from there `color = mix(color, haze, 1.0)` is the haze constant whatever
+was computed into it. Everything that reaches nothing but `color` is dead work out
+there, and out there is most of the visible planet by area.
+
+Seven blocks sit behind one `if (!beyond_haze)`: the reef and weather washes, the
+whitecaps, the land palette with its grain and scree, the river banks, the city
+albedo, the marched cast shadow, and the cavity. What still runs is what reaches
+`EMISSION`, `ROUGHNESS` or `NORMAL` — `windows`, `glare` and the `shore`, `land`
+and `ripple` it needs, the river sheen, the relief slopes. Those are the whole
+appearance of a far field seen through a hundred units of air.
+
+**The near miss worth recording.** `EMISSION` carries `(1.0 - haze * 0.65)`, so at
+`haze == 1` it does not vanish: far city windows and sea glitter survive at 35 %.
+A guard that skipped them would have read as equivalent and quietly darkened every
+fogged city on the planet. Only the albedo-only path is free, and only because the
+haze overwrites it whole.
+
+`HAZE_FAR` is one constant feeding both the fade and the comparison, so the cheap
+path can never cover less than the haze does.
+
 ## Recommended sequence
 
 1. ~~**O6**~~ — measured at 0.6-1.0 ms, closed without a change.
@@ -422,6 +451,7 @@ measurement says leave it alone.
 5. **O4** — done, -4.5 % at 2.5K. Two trims kept, two rejected on measurement.
 6. **O5** — done, -16.9 % at 4K. The architectural ceiling, and most of it was
    collected.
+7. **O7** — done, -21 % at 4k. The far field stops shading what the haze covers.
 
 Every option on the list has now been either delivered or measured and closed, and
 `tools/perf_probe.tscn` carries a row for each so the numbers can be re-derived
@@ -435,7 +465,9 @@ O1 and O2 together take a 2560 x 1440 window from 27.2 ms to 11.1 ms (**-59 %**)
 and a 4K window from roughly 40 ms to the 16.7 ms refresh ceiling. On the shader
 itself, O2 + O4 + O5 took a 2560 x 1440 *render* from 27.2 ms to 17.4 ms
 (**-36 %**) and a 5120 x 2880 render from 98.2 ms to 64.0 ms (**-35 %**), which is
-a 5.86 -> 4.35 ms/Mpx slope.
+a 5.86 -> 4.35 ms/Mpx slope. O7 took the 4K render on to 49.4 ms and the slope to
+3.35 ms/Mpx, and it is the first of these to come from what a far fragment need
+not compute rather than from what it need not synthesise.
 
 What is left is a machine four times slower than this one at the shipping 1280 x 720:
 the adaptive ladder answers it by rendering at 640 x 360, which is a real loss of
