@@ -74,6 +74,11 @@ const float RIVER_BANK = 0.22;
 
 varying vec3 object_position;
 
+// Where the aerial perspective saturates, in world units. The shader compares
+// against this as well as fading with it: one number, so the far field can never
+// be given a cheaper path than the haze actually covers.
+const float HAZE_FAR = 138.0;
+
 float hash31(vec3 p) {
 	p = fract(p * 0.1031);
 	p += dot(p, p.yzx + 33.33);
@@ -195,6 +200,19 @@ void fragment() {
 	float camera_distance = length(VERTEX);
 	float fine_weight = 1.0 - smoothstep(35.0, 95.0, camera_distance);
 
+	// Past HAZE_FAR the aerial-perspective smoothstep below saturates, so `ALBEDO`
+	// is the haze constant whatever the palette, the ocean, the rivers, the city
+	// albedo, the marched shadow and the cavity computed. Everything that reaches
+	// nothing but `color` is dead work out there, and this is exactly where it
+	// stops being worth running -- exact rather than approximate, because the
+	// branch sits on the saturation point and not on a fade.
+	//
+	// What still runs is whatever reaches `EMISSION`, `ROUGHNESS` or `NORMAL`: the
+	// window light, the glare and the `shore`, `land` and `ripple` it needs, the
+	// river sheen, the relief slopes. Those are the whole appearance of a far field
+	// seen through a hundred units of air.
+	bool beyond_haze = camera_distance >= HAZE_FAR;
+
 	// --- palette ---
 	// Deep water is nearly black on purpose: from this height the sea is seen
 	// through its own thickness, so the colour that reads is the seabed's, not the
@@ -227,18 +245,21 @@ void fragment() {
 	// turquoise.
 	float shore = 1.0 - smoothstep(0.0, 0.25, depth);
 
-	// Reefs. The one thing that keeps the open sea from being a flat fill: isolated
-	// shoals where the seabed comes up, with a hard enough edge to read as a shape
-	// rather than as mush. Static, because a seabed does not move.
-	float bank = smoothstep(0.62, 0.70, value_noise3(p * 0.045)) * (1.0 - shore);
-	vec3 water = mix(deep_water, reef_water, bank);
-	water = mix(water, shallow_water, shore);
+	vec3 water = deep_water;
+	if (!beyond_haze) {
+		// Reefs. The one thing that keeps the open sea from being a flat fill: isolated
+		// shoals where the seabed comes up, with a hard enough edge to read as a shape
+		// rather than as mush. Static, because a seabed does not move.
+		float bank = smoothstep(0.62, 0.70, value_noise3(p * 0.045)) * (1.0 - shore);
+		water = mix(deep_water, reef_water, bank);
+		water = mix(water, shallow_water, shore);
 
-	// Weather. A slow tonal wash that never settles, so the open sea has some life
-	// instead of a flat fill. Large and low contrast on purpose: this is the sea
-	// breathing, not a wave.
-	float drift = value_noise3(p * 0.030 + vec3(TIME * 0.013, 0.0, TIME * 0.009));
-	water *= 0.96 + drift * 0.08;
+		// Weather. A slow tonal wash that never settles, so the open sea has some life
+		// instead of a flat fill. Large and low contrast on purpose: this is the sea
+		// breathing, not a wave.
+		float drift = value_noise3(p * 0.030 + vec3(TIME * 0.013, 0.0, TIME * 0.009));
+		water *= 0.96 + drift * 0.08;
+	}
 
 	// Ripples. Two octaves of value noise scrolled down one wind direction and
 	// mildly stretched across it, which is what wind does to a surface. The octaves
@@ -255,19 +276,21 @@ void fragment() {
 		  value_noise3(p * vec3(0.42, 0.78, 0.42) + wind * (TIME * 0.55)) * 0.625
 		+ value_noise3(p * vec3(0.93, 1.72, 0.93) + wind * (TIME * 0.95)) * 0.375
 		- 0.5;
-	water *= 1.0 + ripple * 0.22;
+	if (!beyond_haze) {
+		water *= 1.0 + ripple * 0.22;
 
-	// Whitecaps: a sparse threshold on a finer noise, stretched across the normal so a
-	// cap is a short streak and not a pebble. Two things had to be tuned on screen.
-	// The scale has to be small, or the caps are pebbles; and they have to cluster,
-	// because a uniform sprinkling reads as video noise. Real chop opens and closes in
-	// patches as the wind gusts, so a broad field gates the flecks and leaves calm
-	// water to breathe between them. Kept off the shallows, where the shoreline
-	// already has its own foam and two foams read as one mistake.
-	float cap_noise = value_noise3(p * vec3(1.10, 2.60, 1.10) + wind * (TIME * 1.05));
-	float gust = smoothstep(0.40, 0.72, value_noise3(p * 0.11 + wind * (TIME * 0.22)));
-	float caps = smoothstep(0.850, 0.945, cap_noise) * gust * (1.0 - shore);
-	water += vec3(0.150, 0.190, 0.200) * caps;
+		// Whitecaps: a sparse threshold on a finer noise, stretched across the normal so a
+		// cap is a short streak and not a pebble. Two things had to be tuned on screen.
+		// The scale has to be small, or the caps are pebbles; and they have to cluster,
+		// because a uniform sprinkling reads as video noise. Real chop opens and closes in
+		// patches as the wind gusts, so a broad field gates the flecks and leaves calm
+		// water to breathe between them. Kept off the shallows, where the shoreline
+		// already has its own foam and two foams read as one mistake.
+		float cap_noise = value_noise3(p * vec3(1.10, 2.60, 1.10) + wind * (TIME * 1.05));
+		float gust = smoothstep(0.40, 0.72, value_noise3(p * 0.11 + wind * (TIME * 0.22)));
+		float caps = smoothstep(0.850, 0.945, cap_noise) * gust * (1.0 - shore);
+		water += vec3(0.150, 0.190, 0.200) * caps;
+	}
 
 	// --- land ---
 	// Sand at the waterline, grass above it, bare rock where the slope wins, snow
@@ -276,35 +299,43 @@ void fragment() {
 	// The beach is one or two world units wide, so the sand-to-grass ramp is
 	// measured against a height of a couple of units and not against a tenth of the
 	// range: a wide sand band turns every coast into a desert.
-	vec3 ground = mix(sand, grass, smoothstep(0.002, 0.014, height));
-	// Bare rock where the slope wins, and again on the high ground where nothing
-	// holds soil. On the detail layer the slope is an angle, so these thresholds
-	// mean a hillside rather than a whole continent.
-	ground = mix(ground, rock, smoothstep(0.45, 1.05, steepness));
-	ground = mix(ground, rock, smoothstep(0.58, 0.88, height) * 0.40);
-	float snowline = 0.62 - field.a * 0.06;
-	ground = mix(ground, snow, smoothstep(snowline, snowline + 0.10, height));
+	// Sand, grass, rock, snow, the grain and the scree are all albedo: they reach
+	// `color` and nothing else, so past the haze they are replaced before they are
+	// seen. `height` and `steepness` are not -- the city chart and the shore use them.
+	vec3 ground = vec3(0.0);
+	if (!beyond_haze) {
+		ground = mix(sand, grass, smoothstep(0.002, 0.014, height));
+		// Bare rock where the slope wins, and again on the high ground where nothing
+		// holds soil. On the detail layer the slope is an angle, so these thresholds
+		// mean a hillside rather than a whole continent.
+		ground = mix(ground, rock, smoothstep(0.45, 1.05, steepness));
+		ground = mix(ground, rock, smoothstep(0.58, 0.88, height) * 0.40);
+		float snowline = 0.62 - field.a * 0.06;
+		ground = mix(ground, snow, smoothstep(snowline, snowline + 0.10, height));
 
-	// Surface grain. Every colour so far is a smooth function of height, slope and
-	// moisture, and a smooth function painted over a smooth height field is clay:
-	// the eye finds no texture anywhere, so the whole landmass reads as one poured
-	// material. Two noise scales at 2.4 and 1.0 units break the albedo up without
-	// touching the shape -- nothing in the lighting changes, only what the ground is
-	// made of. It is also what keeps the palette from banding between its thresholds.
-	float grain = value_noise3(p * 0.42) * 0.60 + value_noise3(p * 0.98) * 0.40;
-	ground *= 0.80 + grain * 0.40;
-	// Bare scree on the steepest faces, where nothing holds. A little, and patchy:
-	// rock everywhere is as flat as grass everywhere.
-	float scree = smoothstep(0.55, 1.15, steepness) * smoothstep(0.42, 0.72, value_noise3(p * 0.21));
-	ground = mix(ground, rock * 0.92, scree * 0.55);
+		// Surface grain. Every colour so far is a smooth function of height, slope and
+		// moisture, and a smooth function painted over a smooth height field is clay:
+		// the eye finds no texture anywhere, so the whole landmass reads as one poured
+		// material. Two noise scales at 2.4 and 1.0 units break the albedo up without
+		// touching the shape -- nothing in the lighting changes, only what the ground is
+		// made of. It is also what keeps the palette from banding between its thresholds.
+		float grain = value_noise3(p * 0.42) * 0.60 + value_noise3(p * 0.98) * 0.40;
+		ground *= 0.80 + grain * 0.40;
+		// Bare scree on the steepest faces, where nothing holds. A little, and patchy:
+		// rock everywhere is as flat as grass everywhere.
+		float scree = smoothstep(0.55, 1.15, steepness) * smoothstep(0.42, 0.72, value_noise3(p * 0.21));
+		ground = mix(ground, rock * 0.92, scree * 0.55);
+	}
 
 	// Rivers. The channel is a distance field, so it draws its own banks: a dark
 	// cut, then water. Without the bank the line sits on the grass like a painted
 	// stroke instead of a valley with water in it.
 	float river = 1.0 - smoothstep(0.006, RIVER_HALF, field.g);
-	float bank_edge = 1.0 - smoothstep(RIVER_HALF, RIVER_BANK, field.g);
-	ground = mix(ground, ground * 0.62, bank_edge * (1.0 - river) * land);
-	ground = mix(ground, shallow_water * 0.72, river * land);
+	if (!beyond_haze) {
+		float bank_edge = 1.0 - smoothstep(RIVER_HALF, RIVER_BANK, field.g);
+		ground = mix(ground, ground * 0.62, bank_edge * (1.0 - river) * land);
+		ground = mix(ground, shallow_water * 0.72, river * land);
+	}
 
 	vec3 color = mix(water, ground, land);
 
@@ -398,16 +429,21 @@ void fragment() {
 	float downtown = smoothstep(0.38, 0.82, value_noise3(p * 0.10));
 	float lit = step(hash21(unit + seed * 3.0 + face + 7.0), CITY_LIT * (0.20 + downtown * 2.0));
 
-	vec3 city_color = mix(vec3(0.052, 0.055, 0.066), vec3(0.011, 0.012, 0.016), road);
-	city_color *= 1.0 - shade * 0.55 * (1.0 - road);
-	city_color = mix(city_color, vec3(0.072, 0.070, 0.066), storey * 0.35 * (1.0 - road));
+	// The city's albedo is one side of a `mix` into `color`; its windows are not,
+	// they are emission. So the albedo half goes behind the same guard as the rest
+	// and the light half stays: a far city still glows, a far roof no longer costs.
 	float city = district * inside * step(0.02, height);
-	// A lit building gets almost no albedo: sunlight on a grey roof washes the
-	// emission out to cream, and the point is that the lights read as lights.
-	city_color = mix(city_color, vec3(0.028, 0.017, 0.010), lit * (1.0 - road));
 	float windows = lit * (1.0 - road) * city;
+	if (!beyond_haze) {
+		vec3 city_color = mix(vec3(0.052, 0.055, 0.066), vec3(0.011, 0.012, 0.016), road);
+		city_color *= 1.0 - shade * 0.55 * (1.0 - road);
+		city_color = mix(city_color, vec3(0.072, 0.070, 0.066), storey * 0.35 * (1.0 - road));
+		// A lit building gets almost no albedo: sunlight on a grey roof washes the
+		// emission out to cream, and the point is that the lights read as lights.
+		city_color = mix(city_color, vec3(0.028, 0.017, 0.010), lit * (1.0 - road));
 
-	color = mix(color, city_color, city);
+		color = mix(color, city_color, city);
+	}
 
 	// --- relief lighting ---
 	// The mesh is a sphere, so its normal says nothing about the terrain. The bake's
@@ -432,7 +468,7 @@ void fragment() {
 	vec3 sun_tangent = sun_direction - up * dot(sun_direction, up);
 	float sun_reach = length(sun_tangent);
 	float shadow = 1.0;
-	if (land > 0.01 && sun_reach > 0.001) {
+	if (!beyond_haze && land > 0.01 && sun_reach > 0.001) {
 		vec3 march = sun_tangent / sun_reach;
 		float climb = dot(sun_direction, up) / sun_reach * 0.5;
 		for (int i = 1; i <= 5; i++) {
@@ -455,19 +491,21 @@ void fragment() {
 			shadow = min(shadow, smoothstep(0.0, 1.2, overshoot));
 		}
 	}
-	color *= mix(1.0, mix(0.38, 1.0, shadow), land);
-	// Hollows darker, crests barely lighter. Applied to albedo so it survives the
-	// tonemapper in the open rather than clamping in the highlights.
-	color *= 1.0 - cavity * 0.45 * land;
+	if (!beyond_haze) {
+		color *= mix(1.0, mix(0.38, 1.0, shadow), land);
+		// Hollows darker, crests barely lighter. Applied to albedo so it survives the
+		// tonemapper in the open rather than clamping in the highlights.
+		color *= 1.0 - cavity * 0.45 * land;
 
-	color += vec3(0.55, 0.80, 0.78) * foam * 0.35;
+		color += vec3(0.55, 0.80, 0.78) * foam * 0.35;
+	}
 
 	// Aerial perspective goes last, so it swallows the palette, the accents and the
 	// city albedo in one pass. Mixing albedo alone would leave the sun glitter of a
 	// far bay punching through the air as a hard spot, so the haze also flattens the
 	// surface response and dims the far windows: air is matte, and a light seen
 	// through 90 units of it is a glow, not a dot.
-	float haze = smoothstep(61.0, 138.0, camera_distance);
+	float haze = smoothstep(61.0, HAZE_FAR, camera_distance);
 	color = mix(color, vec3(0.115, 0.150, 0.180), haze);
 
 	// Glare on the chop, added straight to emission. In albedo it would only dim the
